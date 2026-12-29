@@ -119,9 +119,9 @@ __global__ void fourierBatchK(const float* levels, const float* w, const float* 
   out[t] = cosf(6.283185307179586f * (tr * w[k] + b[k]));
 }
 // out[s][i][c] = base[i][c] + v[s][c]
-__global__ void baseplusK(const float* __restrict__ base, const float* __restrict__ v, float* __restrict__ out, int S, int n, int C) {
+__global__ void baseplusK(const float* __restrict__ base, const float* __restrict__ v, float* __restrict__ out, int S, int n, int C, bool vectorized) {
   size_t t = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
-  if ((C & 3) == 0 && (((uintptr_t)base | (uintptr_t)v | (uintptr_t)out) & 15) == 0) {
+  if (vectorized) {
     int c4 = C >> 2;
     size_t n4 = (size_t)S * n * c4;
     if (t >= n4) return;
@@ -136,6 +136,11 @@ __global__ void baseplusK(const float* __restrict__ base, const float* __restric
   if (t >= (size_t)S * n * C) return;
   int c = (int)(t % C); size_t si = t / C; int s = (int)(si / n), i = (int)(si % n);
   out[t] = base[(size_t)i * C + c] + v[(size_t)s * C + c];
+}
+inline void launchBasePlus(const float* base, const float* v, float* out, int S, int n, int C) {
+  bool vectorized = (C & 3) == 0 && (((uintptr_t)base | (uintptr_t)v | (uintptr_t)out) & 15) == 0;
+  size_t count = (size_t)S * n * (vectorized ? C / 4 : C);
+  baseplusK<<<blocks(count), 256, 0, STREAM>>>(base, v, out, S, n, C, vectorized);
 }
 inline void setNoise(float noiseLevel) {
   static LF_TLS float* pinned = nullptr;
@@ -446,7 +451,7 @@ inline Conditioning diffusionConditioning(const float* trunkSingle, const float*
   float* proj = scratch<float>("dc.noiseproj", Cs);
   linear<float, float>(en, proj, 1, (int)nc, Cs, P + ".noiseEmbeddingInitialProjection");
   float* single = scratch<float>("dc.single", (size_t)n * Cs);
-  baseplusK<<<blocks((size_t)n * Cs), 256, 0, STREAM>>>(DCACHE.singleBase, proj, single, 1, n, Cs);
+  launchBasePlus(DCACHE.singleBase, proj, single, 1, n, Cs);
   for (int k = 0; k < 2; ++k) plainTransition(single, n, Cs, 2, P + ".singleTransitions." + std::to_string(k));
   singleFinalNorm(single, n);
   return { single, DCACHE.pair };
@@ -7569,7 +7574,7 @@ inline void precomputeNow(DiffusionFold& f, const std::vector<float>& levels) {
   size_t rows = (size_t)S * n;
   f.preSingle = scratch<float>("pre.single", rows * Cs);
   f.preSnProj = scratch<float>("pre.snProj", rows * perToken);
-  baseplusK<<<blocks(rows * Cs), 256, 0, STREAM>>>(DCACHE.singleBase, proj, f.preSingle, S, n, Cs);
+  launchBasePlus(DCACHE.singleBase, proj, f.preSingle, S, n, Cs);
   const auto [af3OwnPre, af3OrOb0Pre] = preDialectAllow();
   const bool ob0ApproxOk = af3OrOb0Pre && preOb0ApproxActive();
   static const int prePt16Env = getenv("AF3_PRE_PT16") ? atoi(getenv("AF3_PRE_PT16")) : 1; // 0=f32, 1=f16-input/f32-acc on AF3+OB0 --approx
